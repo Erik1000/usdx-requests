@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+import logging
 import os
 import sqlite3
+import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -21,9 +23,14 @@ DATABASE = Path(os.environ.get("USDX_QUEUE_DB", "usdx-queue.sqlite3"))
 STATUS_PORT = int(os.environ.get("USDX_STATUS_PORT", "8766"))
 STATUS_HOST = os.environ.get("USDX_STATUS_HOST", "127.0.0.1")
 SONG_ROOT = Path(os.environ.get("USDX_SONG_ROOT", "game/songs")).resolve()
+PLAYLIST_DIR = os.environ.get("USDX_PLAYLIST_DIR", "")
+GAME_SONG_ROOT = os.environ.get("USDX_GAME_SONG_ROOT", "")
+QUEUE_MARKER = "#USDX_REQUESTS_QUEUE: "
 
 game = {"online": False, "state": "offline", "artist": "", "title": ""}
 connection_generation = 0
+playlist_report = {"error": "", "items": {}}
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -45,6 +52,8 @@ def initialize():
             title TEXT NOT NULL, requester TEXT NOT NULL, lyrics INTEGER NOT NULL,
             vocals INTEGER NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
             created REAL NOT NULL)""")
+        con.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.execute("INSERT OR IGNORE INTO settings VALUES ('playlist_owner', ?)", (str(uuid.uuid4()),))
 
 
 class QueueRequest(BaseModel):
@@ -85,26 +94,138 @@ async def request_download(song_id):
         raise
 
 
-def find_song_file(song_id):
-    """Resolve identity using Syncer's .usdb files; reject ambiguous copies."""
-    matches = set()
+def find_song_files(song_ids):
+    """Resolve identities using Syncer's .usdb files; reject ambiguous copies."""
+    matches = {song_id: set() for song_id in song_ids}
+    if not matches:
+        return {}
     root = SONG_ROOT.resolve()
     for metadata in root.rglob("*.usdb"):
         try:
             data = json.loads(metadata.read_text(encoding="utf-8"))
-            if data.get("song_id") != song_id or data.get("version") != 1:
+            if not isinstance(data, dict):
                 continue
-            name = (data.get("txt") or {}).get("fname")
+            song_id = data.get("song_id")
+            if song_id not in matches or data.get("version") != 1:
+                continue
+            txt = data.get("txt")
+            if not isinstance(txt, dict):
+                continue
+            name = txt.get("fname")
             if not isinstance(name, str) or Path(name).name != name:
                 continue
             path = (metadata.parent / name).resolve()
             if path.is_relative_to(root) and path.is_file():
-                matches.add(path)
+                matches[song_id].add(path)
         except (OSError, ValueError, TypeError):
             continue
-    if len(matches) != 1:
-        return None
-    return next(iter(matches))
+    return {song_id: next(iter(paths)) if len(paths) == 1 else None
+            for song_id, paths in matches.items()}
+
+
+def find_song_file(song_id):
+    return find_song_files({song_id})[song_id]
+
+
+def game_song_path(song_file):
+    """Translate the shared root to the path visible to the game, if needed."""
+    relative = song_file.relative_to(SONG_ROOT.resolve())
+    if not GAME_SONG_ROOT:
+        value = str(song_file)
+    else:
+        path_class = PureWindowsPath if ('\\' in GAME_SONG_ROOT or
+                                        (len(GAME_SONG_ROOT) > 1 and GAME_SONG_ROOT[1] == ':')) else PurePosixPath
+        root = path_class(GAME_SONG_ROOT)
+        if not root.is_absolute():
+            raise ValueError("USDX_GAME_SONG_ROOT must be an absolute game-side path")
+        value = str(root.joinpath(*relative.parts))
+    if '\n' in value or '\r' in value:
+        raise ValueError("Song path cannot be represented in a playlist")
+    return value
+
+
+def playlist_text(entries, marker):
+    """Return the playlist and the status of each request with a local song."""
+    lines = [marker, "#Name: queue", "#FixedOrder: On", "#Songs:"]
+    item_states = {}
+    resolved = find_song_files({item['song_id'] for item in entries if item['state'] == 'ready'})
+    for item in entries:
+        if item['state'] != 'ready':
+            continue
+        song_id = item['song_id']
+        song_file = resolved[song_id]
+        if song_file is None:
+            item_states[item['id']] = ("waiting", "Song file is missing or its USDB ID is ambiguous")
+            continue
+        try:
+            path = game_song_path(song_file)
+        except ValueError as exc:
+            item_states[item['id']] = ("error", str(exc))
+            continue
+        artist = item['artist'].replace('\r', ' ').replace('\n', ' ').replace(':', '-') or '?'
+        title = item['title'].replace('\r', ' ').replace('\n', ' ') or '?'
+        if artist.startswith('#'):
+            artist = '_' + artist
+        lines.extend((f"#USDX_FILE: {path}", f"{artist} : {title}"))
+        item_states[item['id']] = ("synced", "")
+    return '\n'.join(lines) + '\n', item_states
+
+
+def synchronize_playlist():
+    """Reconcile the service-owned playlist without touching unrelated files."""
+    with db() as con:
+        entries = [dict(row) for row in con.execute("SELECT * FROM queue ORDER BY created, rowid")]
+        marker = QUEUE_MARKER + con.execute("SELECT value FROM settings WHERE key='playlist_owner'").fetchone()[0]
+    report = {"error": "", "items": {}}
+    if not PLAYLIST_DIR:
+        report['error'] = "Set USDX_PLAYLIST_DIR to the game's playlist directory"
+        playlist_report.update(report)
+        return
+
+    directory = Path(PLAYLIST_DIR)
+    target = directory / 'queue.upl'
+    temp_name = None
+    try:
+        if not directory.is_dir():
+            raise ValueError("The configured USDX playlist directory does not exist")
+        if target.is_symlink():
+            raise ValueError("queue.upl is a symbolic link; refusing to overwrite it")
+        previous = None
+        if target.exists():
+            previous = target.read_text(encoding='utf-8')
+            if previous.splitlines()[:1] != [marker]:
+                raise ValueError("queue.upl already exists and is not managed by this USDX Requests database")
+        contents, report['items'] = playlist_text(entries, marker)
+        if contents != previous:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='\n',
+                                             dir=directory, prefix='.queue-', suffix='.tmp',
+                                             delete=False) as temp:
+                temp_name = temp.name
+                temp.write(contents)
+                temp.flush()
+                os.fsync(temp.fileno())
+            os.replace(temp_name, target)
+            temp_name = None
+    except ValueError as exc:
+        report['error'] = f"Could not update USDX playlist: {exc}"
+        report['items'] = {}
+    except (OSError, UnicodeError) as exc:
+        logger.warning("Could not update USDX playlist: %s", exc)
+        report['error'] = "Could not read or write the USDX playlist; check directory access"
+        report['items'] = {}
+    finally:
+        if temp_name is not None:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+        playlist_report.update(report)
+
+
+async def sync_playlist():
+    # Serializing exports prevents an older snapshot from replacing a newer one.
+    async with app.state.playlist_lock:
+        await asyncio.to_thread(synchronize_playlist)
 
 
 async def status_client(reader, writer):
@@ -131,7 +252,9 @@ async def status_client(reader, writer):
 
 
 async def update_downloads():
-    while True:
+    next_playlist_check = 0
+    while not app.state.worker_stop.is_set():
+        changed = False
         with db() as con:
             ids = [row[0] for row in con.execute("SELECT DISTINCT song_id FROM queue WHERE state='downloading'")]
         for song_id in ids:
@@ -139,35 +262,41 @@ async def update_downloads():
                 status = await syncer("GET", f"/api/songs/{song_id}/download")
                 if status.get("is_downloaded"):
                     with db() as con:
-                        con.execute("UPDATE queue SET state='ready', message='' WHERE song_id=? AND state='downloading'", (song_id,))
+                        changed |= bool(con.execute("UPDATE queue SET state='ready', message='' WHERE song_id=? AND state='downloading'", (song_id,)).rowcount)
                 elif status.get("status_code") == 5:
                     with db() as con:
-                        con.execute("UPDATE queue SET state='failed', message='Download failed in USDB Syncer' WHERE song_id=? AND state='downloading'", (song_id,))
+                        changed |= bool(con.execute("UPDATE queue SET state='failed', message='Download failed in USDB Syncer' WHERE song_id=? AND state='downloading'", (song_id,)).rowcount)
                 elif status.get("status_code") not in (3, 4):
                     with db() as con:
                         # The accepted job can take a moment to become visible.
-                        con.execute("UPDATE queue SET state='failed', message='Download stopped before both song and audio were available' WHERE song_id=? AND state='downloading' AND created<?", (song_id, time.time() - 30))
+                        changed |= bool(con.execute("UPDATE queue SET state='failed', message='Download stopped before both song and audio were available' WHERE song_id=? AND state='downloading' AND created<?", (song_id, time.time() - 30)).rowcount)
             except HTTPException:
                 pass
-        await asyncio.sleep(3)
+        if changed or time.monotonic() >= next_playlist_check:
+            await sync_playlist()
+            next_playlist_check = time.monotonic() + 10
+        try:
+            await asyncio.wait_for(app.state.worker_stop.wait(), timeout=3)
+        except asyncio.TimeoutError:
+            pass
 
 
 @asynccontextmanager
 async def lifespan(app):
     initialize()
+    app.state.playlist_lock = asyncio.Lock()
+    app.state.worker_stop = asyncio.Event()
+    await sync_playlist()
     listener = await asyncio.start_server(status_client, STATUS_HOST, STATUS_PORT)
     app.state.status_port = listener.sockets[0].getsockname()[1]
     worker = asyncio.create_task(update_downloads())
     try:
         yield
     finally:
-        worker.cancel()
+        app.state.worker_stop.set()
         listener.close()
         await listener.wait_closed()
-        try:
-            await worker
-        except asyncio.CancelledError:
-            pass
+        await worker
 
 
 app = FastAPI(title="USDX Requests", lifespan=lifespan)
@@ -191,13 +320,19 @@ async def download(song_id: int):
 
 @app.get("/api/status")
 async def status():
-    return game
+    return {**game, "playlist_error": playlist_report['error']}
 
 
 @app.get("/api/queue")
 async def queue():
     with db() as con:
-        return [dict(row) for row in con.execute("SELECT * FROM queue ORDER BY created, rowid")]
+        entries = [dict(row) for row in con.execute("SELECT * FROM queue ORDER BY created, rowid")]
+    for item in entries:
+        state, message = playlist_report['items'].get(item['id'], ("waiting", ""))
+        if item['state'] == 'ready' and playlist_report['error']:
+            state, message = 'error', playlist_report['error']
+        item.update(playlist_status=state, playlist_message=message)
+    return entries
 
 
 @app.post("/api/queue", status_code=201)
@@ -211,6 +346,7 @@ async def enqueue(request: QueueRequest):
             int(request.lyrics), int(request.vocals), "ready" if status.get("is_downloaded") else "downloading", "", time.time())
     with db() as con:
         con.execute("INSERT INTO queue VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", item)
+    await sync_playlist()
     return {"id": item[0], "state": item[7]}
 
 
@@ -220,3 +356,4 @@ async def remove(request_id: str):
         cur = con.execute("DELETE FROM queue WHERE id=? AND state IN ('ready','downloading','failed')", (request_id,))
         if not cur.rowcount:
             raise HTTPException(404, "Queue entry not found or cannot be removed")
+    await sync_playlist()

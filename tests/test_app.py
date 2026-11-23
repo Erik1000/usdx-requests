@@ -4,7 +4,9 @@ import socket
 import tempfile
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from unittest.mock import patch
 
 from fastapi import HTTPException
@@ -19,9 +21,13 @@ class WebTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.db = patch.object(service, 'DATABASE', Path(self.tmp.name) / 'queue.sqlite')
         self.root = patch.object(service, 'SONG_ROOT', Path(self.tmp.name))
+        self.playlist_dir = Path(self.tmp.name) / 'playlists'
+        self.playlist_dir.mkdir()
+        self.playlist = patch.object(service, 'PLAYLIST_DIR', str(self.playlist_dir))
+        self.game_root = patch.object(service, 'GAME_SONG_ROOT', '')
         self.port = patch.object(service, 'STATUS_PORT', 0)
         self.host = patch.object(service, 'STATUS_HOST', '127.0.0.1')
-        for item in (self.db, self.root, self.port, self.host):
+        for item in (self.db, self.root, self.port, self.host, self.playlist, self.game_root):
             item.start()
             self.addCleanup(item.stop)
         self.client = TestClient(service.app)
@@ -69,6 +75,149 @@ class WebTests(unittest.TestCase):
 
     def test_whitespace_requester_rejected(self):
         self.assertEqual(self.client.post('/api/queue', json={'song_id': 9, 'requester': '  '}).status_code, 422)
+
+    def create_song(self, song_id=9):
+        directory = Path(self.tmp.name) / 'songs' / 'a song'
+        directory.mkdir(parents=True, exist_ok=True)
+        song = directory / 'song.txt'
+        song.write_text('#TITLE:Song\n', encoding='utf8')
+        (directory / 'a.usdb').write_text(json.dumps({
+            'version': 1, 'song_id': song_id, 'txt': {'fname': 'song.txt'}
+        }), encoding='utf8')
+        return song.resolve()
+
+    def test_requests_are_mirrored_to_owned_playlist_and_removed(self):
+        song = self.create_song()
+        async def fake(method, path, **kwargs):
+            if path.endswith('/download'):
+                return {'status_code': 1, 'is_downloaded': True}
+            return {'song_id': 9, 'artist': 'Queen', 'title': 'Song'}
+        with patch.object(service, 'syncer', side_effect=fake):
+            one = self.client.post('/api/queue', json={'song_id': 9, 'requester': 'Alice'}).json()
+            two = self.client.post('/api/queue', json={'song_id': 9, 'requester': 'Bob'}).json()
+        path = self.playlist_dir / 'queue.upl'
+        contents = path.read_text(encoding='utf8')
+        self.assertIn('#FixedOrder: On', contents)
+        self.assertEqual(contents.count('#USDX_FILE: ' + str(song)), 2)
+        self.assertEqual([x['playlist_status'] for x in self.client.get('/api/queue').json()], ['synced', 'synced'])
+        self.assertEqual(self.client.delete('/api/queue/' + one['id']).status_code, 204)
+        self.assertEqual(path.read_text(encoding='utf8').count('#USDX_FILE:'), 1)
+        self.assertEqual(self.client.delete('/api/queue/' + two['id']).status_code, 204)
+        self.assertNotIn('#USDX_FILE:', path.read_text(encoding='utf8'))
+
+    def test_unowned_playlist_is_never_overwritten(self):
+        self.create_song()
+        path = self.playlist_dir / 'queue.upl'
+        path.write_text('#Name: My own queue\n', encoding='utf8')
+        async def fake(method, route, **kwargs):
+            if route.endswith('/download'):
+                return {'status_code': 1, 'is_downloaded': True}
+            return {'song_id': 9, 'artist': 'Queen', 'title': 'Song'}
+        with patch.object(service, 'syncer', side_effect=fake):
+            result = self.client.post('/api/queue', json={'song_id': 9, 'requester': 'Alice'})
+        self.assertEqual(result.status_code, 201)
+        self.assertEqual(path.read_text(encoding='utf8'), '#Name: My own queue\n')
+        self.assertEqual(self.client.get('/api/queue').json()[0]['playlist_status'], 'error')
+        self.assertIn('not managed', self.client.get('/api/status').json()['playlist_error'])
+
+    def test_playlist_from_a_different_database_is_not_overwritten(self):
+        path = self.playlist_dir / 'queue.upl'
+        existing = '#USDX_REQUESTS_QUEUE: another-database\n#Name: queue\n'
+        path.write_text(existing, encoding='utf8')
+        service.synchronize_playlist()
+        self.assertEqual(path.read_text(encoding='utf8'), existing)
+        self.assertIn('not managed', service.playlist_report['error'])
+
+    def test_download_is_exported_after_syncer_confirms_completion(self):
+        song = self.create_song()
+        download = {'done': False}
+        async def fake(method, route, **kwargs):
+            if route.endswith('/download'):
+                return {'status_code': 1 if download['done'] else 3,
+                        'is_downloaded': download['done']}
+            return {'song_id': 9, 'artist': 'Queen', 'title': 'Song'}
+        with patch.object(service, 'syncer', side_effect=fake):
+            response = self.client.post('/api/queue', json={'song_id': 9, 'requester': 'Alice'})
+            self.assertEqual(response.json()['state'], 'downloading')
+            path = self.playlist_dir / 'queue.upl'
+            self.assertNotIn('#USDX_FILE:', path.read_text(encoding='utf8'))
+            download['done'] = True
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                item = self.client.get('/api/queue').json()[0]
+                if item['playlist_status'] == 'synced':
+                    break
+                time.sleep(.1)
+            self.assertEqual(item['state'], 'ready')
+            self.assertEqual(item['playlist_status'], 'synced')
+            self.assertIn('#USDX_FILE: ' + str(song), path.read_text(encoding='utf8'))
+
+    def test_request_downloads_via_syncer_http_and_updates_playlist(self):
+        song = self.create_song()
+        state = {'queued': False, 'done': False}
+
+        class FakeSyncer(BaseHTTPRequestHandler):
+            def reply(self, body, code=200):
+                payload = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                if self.path == '/api/songs/9':
+                    self.reply({'song_id': 9, 'artist': 'Queen', 'title': 'Song'})
+                elif self.path == '/api/songs/9/download':
+                    self.reply({'status_code': 1 if state['done'] else (3 if state['queued'] else 0),
+                                'is_downloaded': state['done']})
+                else:
+                    self.send_error(404)
+
+            def do_POST(self):
+                if self.path != '/api/songs/9/download':
+                    self.send_error(404)
+                    return
+                self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                state['queued'] = True
+                self.reply({'status_code': 3, 'is_downloaded': False}, 202)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), FakeSyncer)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.object(service, 'SYNCER', f'http://127.0.0.1:{server.server_port}'):
+                response = self.client.post('/api/queue', json={'song_id': 9, 'requester': 'Alice'})
+                self.assertEqual(response.status_code, 201)
+                self.assertTrue(state['queued'])
+                state['done'] = True
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    entry = self.client.get('/api/queue').json()[0]
+                    if entry['playlist_status'] == 'synced':
+                        break
+                    time.sleep(.1)
+                self.assertEqual(entry['playlist_status'], 'synced')
+                self.assertIn('#USDX_FILE: ' + str(song), (self.playlist_dir / 'queue.upl').read_text(encoding='utf8'))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_game_path_translation_and_ambiguous_song(self):
+        song = self.create_song()
+        (Path(self.tmp.name) / 'invalid.usdb').write_text('[]', encoding='utf8')
+        self.assertEqual(service.find_song_file(9), song)
+        with patch.object(service, 'GAME_SONG_ROOT', r'C:\Music'):
+            self.assertEqual(service.game_song_path(song), r'C:\Music\songs\a song\song.txt')
+        duplicate = Path(self.tmp.name) / 'other'
+        duplicate.mkdir()
+        (duplicate / 'two.txt').write_text('song', encoding='utf8')
+        (duplicate / 'b.usdb').write_text(json.dumps({'version': 1, 'song_id': 9, 'txt': {'fname': 'two.txt'}}), encoding='utf8')
+        self.assertIsNone(service.find_song_file(9))
 
     def test_installed_frontend_is_served(self):
         self.assertIn('Song requests', self.client.get('/').text)

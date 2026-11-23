@@ -2,11 +2,11 @@
 
 A standalone FastAPI companion for UltraStar Deluxe and USDB Syncer. It searches
 the Syncer catalog, starts downloads, saves song requests and displays USDX's
-current singing status.
+current singing status. Downloaded requests are mirrored to a USDX playlist
+named `queue` when the shared song and playlist directories are configured.
 
-**Current limitation:** the USDX bridge only reports status. The queue does not
-yet control the game or automatically play songs; lyrics and vocals preferences
-are saved but are not applied by USDX.
+**Current limitation:** the queue does not yet automatically play songs; lyrics
+and vocals preferences are saved but are not applied by USDX.
 
 ## Run locally
 
@@ -46,10 +46,39 @@ game, or wait for the game's automatic reconnect.
 | `USDX_STATUS_HOST` | `127.0.0.1` | Address on which the status listener binds |
 | `USDX_STATUS_PORT` | `8766` | Status listener port; must match the game |
 | `USDX_QUEUE_DB` | `usdx-queue.sqlite3` | SQLite database path, relative to the working directory unless absolute |
-| `USDX_SONG_ROOT` | `game/songs` | Shared song directory used by the future playback integration |
+| `USDX_SONG_ROOT` | `game/songs` | Directory containing Syncer's downloaded songs and `.usdb` metadata, as seen by this service |
+| `USDX_PLAYLIST_DIR` | unset | USDX's actual playlist directory, as seen by this service; required to export the queue |
+| `USDX_GAME_SONG_ROOT` | unset | Same song directory as seen by USDX, when its path differs from `USDX_SONG_ROOT` |
 
-The song resolver reads Syncer's `.usdb` metadata to identify a song file by
-USDB ID. It is not currently used to start songs.
+## USDX queue playlist
+
+Set `USDX_SONG_ROOT` to Syncer's configured download directory, and
+`USDX_PLAYLIST_DIR` to the playlist directory used by USDX. For portable Windows
+builds the latter is normally `playlists` next to the game executable; for an
+installed Windows build it can be `%APPDATA%\ultrastardx\playlists`, and for
+Linux it is typically `~/.ultrastardx/playlists`. The directory must exist and
+be writable by the service. Start or restart the service after setting them.
+
+Requests are persisted in SQLite immediately. Once Syncer reports that lyrics
+and audio are downloaded, the service locates the TXT file from Syncer's
+`.usdb` metadata and mirrors it to `queue.upl` in request order. Each entry
+includes its exact song path, which this USDX build uses to distinguish songs
+with the same artist and title. The UI shows whether an entry is in the file or
+still waiting; file and configuration errors are shown in the queue panel.
+Playlist export is retried automatically after temporary errors.
+
+Select **Load playlist → queue** in USDX to see updates. The updated USDX build
+discovers the playlist even if it is created after startup. USDX indexes songs
+at startup, so restart USDX after downloading songs it has not indexed yet;
+its configured song directories must include the same songs. Multiple requests
+for the same song remain separate in the web queue and playlist file, but
+USDX's song selection shows each song only once.
+
+The service owns `queue.upl`: manage requests through the web interface.
+It refuses to overwrite an existing `queue.upl` without its database's ownership marker;
+rename an unrelated playlist before enabling export. If the file is modified
+in USDX and loses that marker, export stops and the UI reports the conflict.
+Other playlists are untouched. Requester names and preferences stay in SQLite.
 
 ## Docker
 
@@ -65,6 +94,10 @@ For Docker Desktop, with Syncer and USDX on the host:
 docker run --name usdx-requests --restart unless-stopped \
   -p 127.0.0.1:8000:8000 -p 127.0.0.1:8766:8766 \
   -e USDB_SYNCER_URL=http://host.docker.internal:8080 \
+  -e USDX_SONG_ROOT=/songs -e USDX_GAME_SONG_ROOT=/absolute/game/song/path \
+  -e USDX_PLAYLIST_DIR=/playlists \
+  -v /absolute/host/song/path:/songs:ro \
+  -v /absolute/host/playlist/path:/playlists \
   -v usdx-requests-data:/data \
   usdx-requests
 ```
@@ -77,6 +110,12 @@ its status listener to all container interfaces; the example publishes it only
 on host loopback. Keep the port mapping and `USDX_STATUS_PORT` aligned if either
 is changed. The named volume preserves the SQLite database across containers.
 Bind-mounting `/data` requires it to be writable by container UID 10001.
+Replace the example bind mounts with actual host directories. On Windows,
+`USDX_GAME_SONG_ROOT` should be the Windows path USDX uses for the mounted song
+directory (for example `C:\Karaoke\Songs`); the service uses the container path
+`/songs` to read metadata. The playlist bind mount must also be writable by
+container UID 10001. If the service and game see the same absolute song path,
+omit `USDX_GAME_SONG_ROOT`.
 
 The web interface, Syncer API, and USDX status protocol have no authentication.
 Keep them on a trusted network, or use an authenticated reverse proxy for HTTP.
