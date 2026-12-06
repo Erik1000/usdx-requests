@@ -6,6 +6,7 @@ RUN pip install --no-cache-dir . \
     && useradd --system --uid 10001 --create-home app \
     && mkdir /data && chown app:app /data
 ENV USDX_QUEUE_DB=/data/queue.sqlite3 \
+    USDX_ADMIN_PASSWORD= \
     USDX_STATUS_HOST=0.0.0.0 \
     PYTHONUNBUFFERED=1
 USER app

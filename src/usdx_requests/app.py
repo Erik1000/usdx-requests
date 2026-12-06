@@ -1,9 +1,12 @@
 """Companion service for USDB Syncer and USDX's local status bridge."""
 
 import asyncio
+import csv
+import io
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import tempfile
 import time
@@ -12,9 +15,10 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
 HERE = Path(__file__).resolve().parent
@@ -25,12 +29,14 @@ STATUS_HOST = os.environ.get("USDX_STATUS_HOST", "127.0.0.1")
 SONG_ROOT = Path(os.environ.get("USDX_SONG_ROOT", "game/songs")).resolve()
 PLAYLIST_DIR = os.environ.get("USDX_PLAYLIST_DIR", "")
 GAME_SONG_ROOT = os.environ.get("USDX_GAME_SONG_ROOT", "")
+ADMIN_PASSWORD = os.environ.get("USDX_ADMIN_PASSWORD", "")
 QUEUE_MARKER = "#USDX_REQUESTS_QUEUE: "
 
 game = {"online": False, "state": "offline", "artist": "", "title": ""}
 connection_generation = 0
 playlist_report = {"error": "", "items": {}}
 logger = logging.getLogger(__name__)
+admin_security = HTTPBasic(auto_error=False)
 
 
 @contextmanager
@@ -58,9 +64,17 @@ def initialize():
 
 class QueueRequest(BaseModel):
     song_id: int = Field(gt=0)
-    requester: str = Field(min_length=1, max_length=80)
+    requester: str | None = Field(default=None, max_length=80)
     lyrics: bool = True
     vocals: bool = True
+
+
+def require_admin(credentials: HTTPBasicCredentials | None = Depends(admin_security)):
+    if not ADMIN_PASSWORD:
+        raise HTTPException(503, "Admin access is not configured")
+    if credentials is None or not secrets.compare_digest(credentials.password, ADMIN_PASSWORD):
+        raise HTTPException(401, "Invalid admin password", headers={"WWW-Authenticate": "Basic"})
+    return credentials
 
 
 async def syncer(method, path, **kwargs):
@@ -80,7 +94,7 @@ async def syncer(method, path, **kwargs):
 
 async def request_download(song_id):
     status = await syncer("GET", f"/api/songs/{song_id}/download")
-    if status.get("is_downloaded") or status.get("status_code") in (3, 4):
+    if song_files_available(song_id) or syncer_status_is_active(status):
         return status
     try:
         return await syncer("POST", f"/api/songs/{song_id}/download", json={})
@@ -89,7 +103,7 @@ async def request_download(song_id):
         # returns 409, so only accept this after checking its actual state.
         if exc.status_code == 409:
             status = await syncer("GET", f"/api/songs/{song_id}/download")
-            if status.get("is_downloaded") or status.get("status_code") in (3, 4):
+            if song_files_available(song_id) or syncer_status_is_active(status):
                 return status
         raise
 
@@ -121,6 +135,58 @@ def find_song_files(song_ids):
             continue
     return {song_id: next(iter(paths)) if len(paths) == 1 else None
             for song_id, paths in matches.items()}
+
+
+def find_song_resources(song_ids):
+    """Resolve the TXT and audio resources required by USDX."""
+    matches = {song_id: {"txt": set(), "audio": set()} for song_id in song_ids}
+    if not matches:
+        return {}
+    root = SONG_ROOT.resolve()
+    for metadata in root.rglob("*.usdb"):
+        try:
+            data = json.loads(metadata.read_text(encoding="utf-8"))
+            song_id = data.get("song_id")
+            if song_id not in matches or data.get("version") != 1:
+                continue
+            for kind in ("txt", "audio"):
+                resource = data.get(kind)
+                name = resource.get("fname") if isinstance(resource, dict) else None
+                if not isinstance(name, str) or Path(name).name != name:
+                    continue
+                path = (metadata.parent / name).resolve()
+                if path.is_relative_to(root) and path.is_file():
+                    matches[song_id][kind].add(path)
+        except (OSError, ValueError, TypeError):
+            continue
+    return {
+        song_id: {
+            kind: next(iter(paths)) if len(paths) == 1 else None
+            for kind, paths in resources.items()
+        }
+        for song_id, resources in matches.items()
+    }
+
+
+def song_files_available(song_id):
+    resources = find_song_resources({song_id}).get(song_id, {})
+    return resources.get("txt") is not None and resources.get("audio") is not None
+
+
+def syncer_status_label(status):
+    value = status.get("status")
+    if value is not None:
+        return str(value) or "Not downloaded"
+    code = status.get("status_code")
+    return str(code) if code is not None else "Unknown"
+
+
+def syncer_status_is_failed(status):
+    return syncer_status_label(status).casefold() in {"failed", "failure"} or status.get("status_code") == 5
+
+
+def syncer_status_is_active(status):
+    return syncer_status_label(status).casefold() in {"pending", "downloading"} or status.get("status_code") in (3, 4)
 
 
 def find_song_file(song_id):
@@ -291,16 +357,17 @@ async def update_downloads():
         for song_id in ids:
             try:
                 status = await syncer("GET", f"/api/songs/{song_id}/download")
-                if status.get("is_downloaded"):
+                available = song_files_available(song_id)
+                if available:
                     with db() as con:
                         changed |= bool(con.execute("UPDATE queue SET state='ready', message='' WHERE song_id=? AND state='downloading'", (song_id,)).rowcount)
-                elif status.get("status_code") == 5:
+                elif syncer_status_is_failed(status):
                     with db() as con:
-                        changed |= bool(con.execute("UPDATE queue SET state='failed', message='Download failed in USDB Syncer' WHERE song_id=? AND state='downloading'", (song_id,)).rowcount)
-                elif status.get("status_code") not in (3, 4):
+                        changed |= bool(con.execute("UPDATE queue SET state='failed', message=? WHERE song_id=? AND state='downloading'", (f"USDB Syncer: {syncer_status_label(status)}; audio and lyrics are not both available", song_id)).rowcount)
+                elif not syncer_status_is_active(status):
                     with db() as con:
                         # The accepted job can take a moment to become visible.
-                        changed |= bool(con.execute("UPDATE queue SET state='failed', message='Download stopped before both song and audio were available' WHERE song_id=? AND state='downloading' AND created<?", (song_id, time.time() - 30)).rowcount)
+                        changed |= bool(con.execute("UPDATE queue SET state='failed', message=? WHERE song_id=? AND state='downloading' AND created<?", (f"USDB Syncer reports {syncer_status_label(status)}, but audio and lyrics are not both available", song_id, time.time() - 30)).rowcount)
             except HTTPException:
                 pass
         if changed or time.monotonic() >= next_playlist_check:
@@ -341,7 +408,12 @@ async def index():
 
 @app.get("/api/songs")
 async def songs(search: str = Query(default="", max_length=200), offset: int = Query(default=0, ge=0)):
-    return await syncer("GET", "/api/songs", params={"search": search, "limit": 30, "offset": offset})
+    results = await syncer("GET", "/api/songs", params={"search": search, "limit": 30, "offset": offset})
+    if isinstance(results, list):
+        for song in results:
+            if isinstance(song, dict) and isinstance(song.get('song_id'), int):
+                song['is_downloaded'] = song_files_available(song['song_id'])
+    return results
 
 
 @app.post("/api/songs/{song_id}/download")
@@ -351,7 +423,8 @@ async def download(song_id: int):
 
 @app.get("/api/status")
 async def status():
-    return {**game, "playlist_error": playlist_report['error']}
+    return {**game, "mode": "live" if game['online'] else "pre-request",
+            "playlist_error": playlist_report['error']}
 
 
 @app.get("/api/queue")
@@ -368,17 +441,63 @@ async def queue():
 
 @app.post("/api/queue", status_code=201)
 async def enqueue(request: QueueRequest):
-    requester = request.requester.strip()
-    if not requester:
-        raise HTTPException(422, "Please enter your name")
+    requester = (request.requester or "").strip()
     song = await syncer("GET", f"/api/songs/{request.song_id}")
     status = await request_download(request.song_id)
     item = (str(uuid.uuid4()), request.song_id, song["artist"], song["title"], requester,
-            int(request.lyrics), int(request.vocals), "ready" if status.get("is_downloaded") else "downloading", "", time.time())
+            int(request.lyrics), int(request.vocals), "ready" if song_files_available(request.song_id) else "downloading", "", time.time())
     with db() as con:
         con.execute("INSERT INTO queue VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", item)
     await sync_playlist()
     return {"id": item[0], "state": item[7]}
+
+
+def admin_entries():
+    with db() as con:
+        return [dict(row) for row in con.execute(
+            "SELECT * FROM queue ORDER BY created, rowid")]
+
+
+async def admin_entries_with_status():
+    entries = admin_entries()
+    statuses = {}
+    for song_id in {entry['song_id'] for entry in entries}:
+        try:
+            statuses[song_id] = await syncer("GET", f"/api/songs/{song_id}/download")
+        except HTTPException as exc:
+            statuses[song_id] = {"status": f"Unavailable ({exc.status_code})"}
+    for entry in entries:
+        status = statuses[entry['song_id']]
+        entry['usdb_status'] = syncer_status_label(status)
+        entry['files_available'] = song_files_available(entry['song_id'])
+    return entries
+
+
+@app.get("/admin")
+async def admin(_: HTTPBasicCredentials = Depends(require_admin)):
+    return FileResponse(HERE / "static" / "admin.html")
+
+
+@app.get("/api/admin/requests")
+async def admin_requests(_: HTTPBasicCredentials = Depends(require_admin)):
+    return await admin_entries_with_status()
+
+
+@app.get("/api/admin/requests.csv")
+async def admin_csv(_: HTTPBasicCredentials = Depends(require_admin)):
+    columns = ('id', 'song_id', 'artist', 'title', 'requester', 'lyrics', 'vocals',
+               'state', 'message', 'usdb_status', 'files_available', 'created')
+    output = io.StringIO(newline='')
+    writer = csv.DictWriter(output, fieldnames=columns)
+    writer.writeheader()
+    entries = await admin_entries_with_status()
+    writer.writerows({column: entry.get(column, '') for column in columns}
+                     for entry in entries)
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=usdx-requests.csv"},
+    )
 
 
 @app.delete("/api/queue/{request_id}", status_code=204)

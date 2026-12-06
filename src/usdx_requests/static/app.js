@@ -26,9 +26,10 @@ async function loadSongs(append = false) {
 async function refresh() {
   try {
     const [state, entries] = await Promise.all([api('/api/status'), api('/api/queue')]);
-    $('#connection').classList.toggle('online', state.online); $('#connection').innerHTML = `<i></i>${state.online ? 'Game connected' : 'Game offline'}`;
-    $('#now-title').textContent = state.title || (state.online ? 'Nothing playing yet' : 'Waiting for USDX'); $('#now-artist').textContent = state.artist || (state.online ? 'Pick a song to get started' : "Connect the game to see what's on"); $('#now-state').textContent = state.state.toUpperCase();
-    $('#playlist-note').textContent = state.playlist_error || "Ready requests appear in USDX's queue playlist. Playback options are saved for later.";
+    $('#connection').classList.toggle('online', state.online); $('#connection').innerHTML = `<i></i>${state.online ? 'Game connected' : 'Pre-request mode'}`;
+    $('#mode-label').textContent = state.online ? 'LIVE MODE' : 'PRE-REQUEST MODE';
+    $('#now-title').textContent = state.online ? (state.title || 'Nothing playing yet') : 'Search and request songs ahead of time'; $('#now-artist').textContent = state.online ? (state.artist || 'Pick a song to get started') : 'Requests will be prepared for the next session.'; $('#now-state').textContent = state.state.toUpperCase();
+    $('#playlist-note').textContent = state.playlist_error || (state.online ? "Ready requests appear in USDX's queue playlist. Playback options are saved for later." : 'Search and pre-request songs while the game is offline.');
     $('#count').textContent = entries.length; const queue = $('#queue'); queue.innerHTML = '';
     if (!entries.length) queue.innerHTML = '<div class="empty">The queue is empty.<br>Be the first to request a song!</div>';
     entries.forEach((item, index) => { const el = document.createElement('div'); el.className = 'queue-item'; const status = item.state === 'ready' ? (item.playlist_message || (item.playlist_status === 'synced' ? 'In USDX playlist' : 'Waiting for playlist')) : (item.message || item.state); el.innerHTML = `<span class="queue-index">${String(index + 1).padStart(2,'0')}</span><div class="queue-info"><strong>${esc(item.title)}</strong><div class="muted">${esc(item.artist)} · ${esc(item.requester)}</div><div class="queue-state">${esc(status)}</div></div><button class="remove" type="button" aria-label="Remove request">×</button>`; el.querySelector('button').onclick = async () => { try { await api(`/api/queue/${item.id}`, {method:'DELETE'}); refresh(); } catch(err) { toast(err.message); } }; queue.append(el); });
@@ -36,5 +37,5 @@ async function refresh() {
 }
 $('#search-form').onsubmit = e => { e.preventDefault(); search = $('#search').value.trim(); loadSongs(); };
 $('#more').onclick = () => loadSongs(true); $('#close').onclick = () => $('#request-dialog').close();
-$('#request-form').onsubmit = async e => { e.preventDefault(); const button = e.submitter; button.disabled = true; $('#form-error').textContent = ''; try { const name = $('#name').value.trim(); if (!name) throw new Error('Please enter your name'); await api('/api/queue', {method:'POST', body:JSON.stringify({song_id:selected.song_id, requester:name, lyrics:$('#lyrics').checked, vocals:$('#vocals').checked})}); localStorage.setItem('usdx-name', name); $('#request-dialog').close(); toast('Added to the queue'); refresh(); } catch(err) { $('#form-error').textContent = err.message; } finally { button.disabled = false; } };
+$('#request-form').onsubmit = async e => { e.preventDefault(); const button = e.submitter; button.disabled = true; $('#form-error').textContent = ''; try { const name = $('#name').value.trim(); await api('/api/queue', {method:'POST', body:JSON.stringify({song_id:selected.song_id, requester:name || null, lyrics:$('#lyrics').checked, vocals:$('#vocals').checked})}); if (name) localStorage.setItem('usdx-name', name); $('#request-dialog').close(); toast('Added to the queue'); refresh(); } catch(err) { $('#form-error').textContent = err.message; } finally { button.disabled = false; } };
 refresh(); setInterval(refresh, 3000); loadSongs();

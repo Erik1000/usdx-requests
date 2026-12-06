@@ -49,6 +49,7 @@ game, or wait for the game's automatic reconnect.
 | `USDX_SONG_ROOT` | `game/songs` | Directory containing Syncer's downloaded songs and `.usdb` metadata, as seen by this service |
 | `USDX_PLAYLIST_DIR` | unset | USDX's actual playlist directory, as seen by this service; required to export the queue |
 | `USDX_GAME_SONG_ROOT` | unset | Base path written into `queue.upl` for USDX, when the game sees songs at a different path than this service |
+| `USDX_ADMIN_PASSWORD` | unset | Password for the `/admin` request log and CSV export; configure it before enabling admin access |
 
 ## USDX queue playlist
 
@@ -63,8 +64,10 @@ be writable by the service. Start or restart the service after setting them.
 
 Requests are persisted in SQLite immediately. When USDX reports that a queued
 song has started playing, the oldest matching request is removed automatically.
-Once Syncer reports that lyrics and audio are downloaded, the service locates
-the TXT file from Syncer's
+The service only marks a request ready when both its lyrics/TXT file and audio
+file exist locally. Syncer's `Synchronized` status alone is not sufficient,
+because Syncer can retain that status after a failed resource download. The
+service locates the TXT file from Syncer's
 `.usdb` metadata and mirrors it to `queue.upl` in request order. Each entry
 includes its exact song path, which this USDX build uses to distinguish songs
 with the same artist and title. The UI shows whether an entry is in the file or
@@ -84,6 +87,12 @@ rename an unrelated playlist before enabling export. If the file is modified
 in USDX and loses that marker, export stops and the UI reports the conflict.
 Other playlists are untouched. Requester names and preferences stay in SQLite.
 
+## Admin request log
+
+Set `USDX_ADMIN_PASSWORD` and open `/admin` to review all requests, including
+the latest USDB Syncer status and whether both audio and lyrics are present.
+The page uses HTTP Basic authentication and provides a CSV download.
+
 ## Docker
 
 Build the image from this project's root:
@@ -99,6 +108,7 @@ docker run --name usdx-requests --restart unless-stopped \
   -p 127.0.0.1:8000:8000 -p 127.0.0.1:8766:8766 \
   -e USDB_SYNCER_URL=http://host.docker.internal:8080 \
   -e USDX_SONG_ROOT=/songs -e USDX_GAME_SONG_ROOT=/absolute/game/song/path \
+  -e USDX_ADMIN_PASSWORD=change-me \
   -e USDX_PLAYLIST_DIR=/playlists \
   -v /absolute/host/song/path:/songs:ro \
   -v /absolute/host/playlist/path:/playlists \

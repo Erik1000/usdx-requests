@@ -12,6 +12,7 @@ services:
       USDX_STATUS_PORT: 8765
       USDX_QUEUE_DB: /data/usdx_db.sqlite
       USDX_PLAYLIST_DIR: /playlists
+      USDX_ADMIN_PASSWORD: ${USDX_ADMIN_PASSWORD:?Set USDX_ADMIN_PASSWORD in .env or the shell environment}
     volumes:
       - /home/karaoke/.ultrastardx/playlists/:/playlists
       - /home/karaoke/songs:/home/karaoke/songs

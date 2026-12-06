@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>USDX · Admin</title><link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header><div class="brand"><span class="brand-icon">♫</span><div><strong>USDX</strong><small>REQUEST ADMIN</small></div></div><a class="action" href="/api/admin/requests.csv">Download CSV</a></header>
+<main>
+  <section class="hero"><div><div class="eyebrow">REQUEST LOG</div><h1>All song<br><em>requests.</em></h1><p>Review the request history and identify who asked for each song.</p></div></section>
+  <section class="admin-panel"><div class="section-head"><div><div class="eyebrow">SQLITE DATABASE</div><h2>Requests <span id="count" class="count">0</span></h2></div></div>
+    <div id="error" class="empty" hidden></div>
+    <div class="admin-table-wrap"><table><thead><tr><th>Requested</th><th>Song</th><th>Name</th><th>USDB Syncer</th><th>Local files</th><th>Request</th></tr></thead><tbody id="requests"></tbody></table></div>
+  </section>
+</main>
+<script>
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const formatDate = value => new Date(Number(value) * 1000).toLocaleString();
+fetch('/api/admin/requests').then(response => { if (!response.ok) throw new Error('Could not load requests'); return response.json(); }).then(items => {
+  document.querySelector('#count').textContent = items.length;
+  document.querySelector('#requests').innerHTML = items.map(item => `<tr><td>${esc(formatDate(item.created))}</td><td><strong>${esc(item.title)}</strong><small>${esc(item.artist)}</small></td><td>${esc(item.requester || 'Anonymous')}</td><td>${esc(item.usdb_status)}<small>${esc(item.state)}${item.message ? ` · ${esc(item.message)}` : ''}</small></td><td>${item.files_available ? 'Audio + lyrics' : 'Incomplete'}</td><td>${item.lyrics ? 'Lyrics' : ''}${item.lyrics && item.vocals ? ' · ' : ''}${item.vocals ? 'Vocals' : ''}</td></tr>`).join('');
+}).catch(error => { const element = document.querySelector('#error'); element.hidden = false; element.textContent = error.message; });
+</script>
+</body>
+</html>
