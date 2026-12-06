@@ -57,7 +57,19 @@ def initialize():
             id TEXT PRIMARY KEY, song_id INTEGER NOT NULL, artist TEXT NOT NULL,
             title TEXT NOT NULL, requester TEXT NOT NULL, lyrics INTEGER NOT NULL,
             vocals INTEGER NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL DEFAULT '',
-            created REAL NOT NULL)""")
+            created REAL NOT NULL, song_data TEXT NOT NULL DEFAULT '{}',
+            completed REAL)""")
+        columns = {row[1] for row in con.execute("PRAGMA table_info(queue)")}
+        if 'song_data' not in columns:
+            con.execute("ALTER TABLE queue ADD COLUMN song_data TEXT NOT NULL DEFAULT '{}'")
+        if 'completed' not in columns:
+            con.execute("ALTER TABLE queue ADD COLUMN completed REAL")
+        con.execute("""CREATE TABLE IF NOT EXISTS song_snapshots (
+            song_id INTEGER PRIMARY KEY, artist TEXT NOT NULL, title TEXT NOT NULL,
+            data TEXT NOT NULL, first_seen REAL NOT NULL, last_seen REAL NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS searches (
+            id TEXT PRIMARY KEY, query TEXT NOT NULL, offset INTEGER NOT NULL,
+            results TEXT NOT NULL, created REAL NOT NULL)""")
         con.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         con.execute("INSERT OR IGNORE INTO settings VALUES ('playlist_owner', ?)", (str(uuid.uuid4()),))
 
@@ -189,6 +201,27 @@ def syncer_status_is_active(status):
     return syncer_status_label(status).casefold() in {"pending", "downloading"} or status.get("status_code") in (3, 4)
 
 
+def store_song_snapshot(con, song, seen=None):
+    if not isinstance(song, dict) or not isinstance(song.get('song_id'), int):
+        return
+    now = time.time() if seen is None else seen
+    data = json.dumps(song, ensure_ascii=False, sort_keys=True)
+    con.execute("""INSERT INTO song_snapshots(song_id, artist, title, data, first_seen, last_seen)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(song_id) DO UPDATE SET artist=excluded.artist, title=excluded.title,
+        data=excluded.data, last_seen=excluded.last_seen""",
+        (song['song_id'], str(song.get('artist', '')), str(song.get('title', '')), data, now, now))
+
+
+def record_search(query, offset, results):
+    now = time.time()
+    with db() as con:
+        for song in results if isinstance(results, list) else []:
+            store_song_snapshot(con, song, now)
+        con.execute("INSERT INTO searches VALUES (?, ?, ?, ?, ?)",
+                    (str(uuid.uuid4()), query, offset, json.dumps(results, ensure_ascii=False), now))
+
+
 def find_song_file(song_id):
     return find_song_files({song_id})[song_id]
 
@@ -232,7 +265,8 @@ def remove_started_request(song_file):
                 continue
             if comparable_song_path(expected) == comparable_song_path(song_file):
                 return bool(con.execute(
-                    "DELETE FROM queue WHERE id=? AND state='ready'", (item['id'],)
+                    "UPDATE queue SET state='played', completed=? WHERE id=? AND state='ready'",
+                    (time.time(), item['id'])
                 ).rowcount)
     return False
 
@@ -267,7 +301,8 @@ def playlist_text(entries, marker):
 def synchronize_playlist():
     """Reconcile the service-owned playlist without touching unrelated files."""
     with db() as con:
-        entries = [dict(row) for row in con.execute("SELECT * FROM queue ORDER BY created, rowid")]
+        entries = [dict(row) for row in con.execute(
+            "SELECT * FROM queue WHERE state IN ('ready', 'downloading', 'failed') ORDER BY created, rowid")]
         marker = QUEUE_MARKER + con.execute("SELECT value FROM settings WHERE key='playlist_owner'").fetchone()[0]
     report = {"error": "", "items": {}}
     if not PLAYLIST_DIR:
@@ -409,6 +444,7 @@ async def index():
 @app.get("/api/songs")
 async def songs(search: str = Query(default="", max_length=200), offset: int = Query(default=0, ge=0)):
     results = await syncer("GET", "/api/songs", params={"search": search, "limit": 30, "offset": offset})
+    record_search(search, offset, results)
     if isinstance(results, list):
         for song in results:
             if isinstance(song, dict) and isinstance(song.get('song_id'), int):
@@ -430,7 +466,8 @@ async def status():
 @app.get("/api/queue")
 async def queue():
     with db() as con:
-        entries = [dict(row) for row in con.execute("SELECT * FROM queue ORDER BY created, rowid")]
+        entries = [dict(row) for row in con.execute(
+            "SELECT * FROM queue WHERE state IN ('ready', 'downloading', 'failed') ORDER BY created, rowid")]
     for item in entries:
         state, message = playlist_report['items'].get(item['id'], ("waiting", ""))
         if item['state'] == 'ready' and playlist_report['error']:
@@ -443,11 +480,16 @@ async def queue():
 async def enqueue(request: QueueRequest):
     requester = (request.requester or "").strip()
     song = await syncer("GET", f"/api/songs/{request.song_id}")
-    status = await request_download(request.song_id)
-    item = (str(uuid.uuid4()), request.song_id, song["artist"], song["title"], requester,
-            int(request.lyrics), int(request.vocals), "ready" if song_files_available(request.song_id) else "downloading", "", time.time())
     with db() as con:
-        con.execute("INSERT INTO queue VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", item)
+        store_song_snapshot(con, song)
+    await request_download(request.song_id)
+    item = (str(uuid.uuid4()), request.song_id, song["artist"], song["title"], requester,
+            int(request.lyrics), int(request.vocals), "ready" if song_files_available(request.song_id) else "downloading", "", time.time(),
+            json.dumps(song, ensure_ascii=False, sort_keys=True), None)
+    with db() as con:
+        con.execute("""INSERT INTO queue
+            (id, song_id, artist, title, requester, lyrics, vocals, state, message, created, song_data, completed)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", item)
     await sync_playlist()
     return {"id": item[0], "state": item[7]}
 
@@ -486,7 +528,7 @@ async def admin_requests(_: HTTPBasicCredentials = Depends(require_admin)):
 @app.get("/api/admin/requests.csv")
 async def admin_csv(_: HTTPBasicCredentials = Depends(require_admin)):
     columns = ('id', 'song_id', 'artist', 'title', 'requester', 'lyrics', 'vocals',
-               'state', 'message', 'usdb_status', 'files_available', 'created')
+               'state', 'message', 'usdb_status', 'files_available', 'created', 'song_data')
     output = io.StringIO(newline='')
     writer = csv.DictWriter(output, fieldnames=columns)
     writer.writeheader()
@@ -503,7 +545,9 @@ async def admin_csv(_: HTTPBasicCredentials = Depends(require_admin)):
 @app.delete("/api/queue/{request_id}", status_code=204)
 async def remove(request_id: str):
     with db() as con:
-        cur = con.execute("DELETE FROM queue WHERE id=? AND state IN ('ready','downloading','failed')", (request_id,))
+        cur = con.execute(
+            "UPDATE queue SET state='cancelled', completed=? WHERE id=? AND state IN ('ready','downloading','failed')",
+            (time.time(), request_id))
         if not cur.rowcount:
             raise HTTPException(404, "Queue entry not found or cannot be removed")
     await sync_playlist()

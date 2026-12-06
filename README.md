@@ -64,6 +64,11 @@ be writable by the service. Start or restart the service after setting them.
 
 Requests are persisted in SQLite immediately. When USDX reports that a queued
 song has started playing, the oldest matching request is removed automatically.
+Search result pages are also recorded, and each request stores a complete
+snapshot of the Syncer song data so the request history remains useful even if
+the song later disappears from USDB or Syncer.
+Played and cancelled requests remain in the database for recovery and admin
+reporting, while the active queue only shows pending requests.
 The service only marks a request ready when both its lyrics/TXT file and audio
 file exist locally. Syncer's `Synchronized` status alone is not sufficient,
 because Syncer can retain that status after a failed resource download. The

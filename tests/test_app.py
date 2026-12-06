@@ -242,6 +242,26 @@ class WebTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn('loadSongs', response.text)
 
+    def test_search_results_and_request_snapshot_are_persisted(self):
+        song = {'song_id': 9, 'artist': 'Queen', 'title': 'Song', 'language': 'en'}
+        async def fake(method, path, **kwargs):
+            if path == '/api/songs':
+                return [song]
+            if path.endswith('/download'):
+                return {'status': 'Synchronized'}
+            return song
+        with patch.object(service, 'syncer', side_effect=fake):
+            self.assertEqual(self.client.get('/api/songs?search=queen').status_code, 200)
+            self.client.post('/api/queue', json={'song_id': 9, 'requester': 'Alice'})
+        with service.db() as con:
+            snapshot = con.execute('SELECT data FROM song_snapshots WHERE song_id=9').fetchone()
+            search = con.execute('SELECT query, results FROM searches').fetchone()
+            request = con.execute('SELECT requester, song_data FROM queue').fetchone()
+        self.assertIn('language', json.loads(snapshot['data']))
+        self.assertEqual(search['query'], 'queen')
+        self.assertIn('Queen', search['results'])
+        self.assertIn('Queen', request['song_data'])
+
     def test_real_status_connection_and_disconnect(self):
         with socket.create_connection(('127.0.0.1', service.app.state.status_port)) as sock:
             sock.sendall(json.dumps({'type': 'status', 'state': 'playing', 'artist': 'Björk', 'title': 'Song', 'song_file': '/private/song.txt'}).encode() + b'\n')
@@ -279,6 +299,13 @@ class WebTests(unittest.TestCase):
                         break
                     time.sleep(.02)
         self.assertEqual(self.client.get('/api/queue').json(), [])
+        with service.db() as con:
+            self.assertEqual(con.execute('SELECT state FROM queue WHERE id=?', (request_id,)).fetchone()[0], 'played')
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if not (self.playlist_dir / 'queue.upl').read_text(encoding='utf8').count('#USDX_FILE: ' + str(song)):
+                break
+            time.sleep(.02)
         self.assertFalse((self.playlist_dir / 'queue.upl').read_text(encoding='utf8').count('#USDX_FILE: ' + str(song)))
 
     def test_admin_lists_syncer_status_and_csv(self):
