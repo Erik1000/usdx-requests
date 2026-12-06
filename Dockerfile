@@ -1,6 +1,5 @@
 FROM python:3
 WORKDIR /app
-USER 1000:1000
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 RUN pip install --no-cache-dir . \
