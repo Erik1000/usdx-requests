@@ -1,0 +1,32 @@
+services:
+  usdx-requests:
+    network_mode: host
+    user: "1000:1000"
+    image: ghcr.io/erik1000/usdx-requests
+    container_name: usdx-requests
+    restart: unless-stopped
+    environment:
+      USDX_SONG_ROOT: /home/karaoke/songs
+      USDB_SYNCER_URL: "http://127.0.0.1:8123"
+      USDX_STATUS_HOST: "localhost"
+      USDX_STATUS_PORT: 8765
+      USDX_QUEUE_DB: /data/usdx_db.sqlite
+      USDX_PLAYLIST_DIR: /playlists
+    volumes:
+      - /home/karaoke/.ultrastardx/playlists/:/playlists
+      - /home/karaoke/songs:/home/karaoke/songs
+      - ./usdx-requests-data:/data
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflared
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      - usdx-requests
+    command:
+      - tunnel
+      - --no-autoupdate
+      - run
+      - --token
+      - ${CLOUDFLARED_TUNNEL_TOKEN:?Set CLOUDFLARED_TUNNEL_TOKEN in .env or the shell environment}
