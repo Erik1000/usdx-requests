@@ -243,6 +243,27 @@ class WebTests(unittest.TestCase):
             time.sleep(.02)
         self.assertFalse(state['online'])
 
+    def test_started_song_is_removed_from_queue(self):
+        song = self.create_song()
+        async def fake(method, path, **kwargs):
+            if path.endswith('/download'):
+                return {'status_code': 1, 'is_downloaded': True}
+            return {'song_id': 9, 'artist': 'Queen', 'title': 'Song'}
+        with patch.object(service, 'syncer', side_effect=fake):
+            request_id = self.client.post('/api/queue', json={
+                'song_id': 9, 'requester': 'Alice'}).json()['id']
+            with socket.create_connection(('127.0.0.1', service.app.state.status_port)) as sock:
+                sock.sendall(json.dumps({
+                    'type': 'status', 'state': 'playing', 'artist': 'Queen',
+                    'title': 'Song', 'song_file': str(song)}).encode() + b'\n')
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    if not self.client.get('/api/queue').json():
+                        break
+                    time.sleep(.02)
+        self.assertEqual(self.client.get('/api/queue').json(), [])
+        self.assertFalse((self.playlist_dir / 'queue.upl').read_text(encoding='utf8').count('#USDX_FILE: ' + str(song)))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -144,6 +144,33 @@ def game_song_path(song_file):
     return value
 
 
+def comparable_song_path(value):
+    """Normalize status and playlist paths for matching across path styles."""
+    return os.path.normcase(os.path.normpath(str(value).replace('\\', '/')))
+
+
+def remove_started_request(song_file):
+    """Remove the oldest ready request whose song has started in USDX."""
+    if not isinstance(song_file, str) or not song_file:
+        return False
+    with db() as con:
+        entries = [dict(row) for row in con.execute(
+            "SELECT * FROM queue WHERE state='ready' ORDER BY created, rowid")]
+        for item in entries:
+            resolved = find_song_file(item['song_id'])
+            if resolved is None:
+                continue
+            try:
+                expected = game_song_path(resolved)
+            except ValueError:
+                continue
+            if comparable_song_path(expected) == comparable_song_path(song_file):
+                return bool(con.execute(
+                    "DELETE FROM queue WHERE id=? AND state='ready'", (item['id'],)
+                ).rowcount)
+    return False
+
+
 def playlist_text(entries, marker):
     """Return the playlist and the status of each request with a local song."""
     lines = [marker, "#Name: queue", "#FixedOrder: On", "#Songs:"]
@@ -242,6 +269,10 @@ async def status_client(reader, writer):
                 continue
             if generation == connection_generation:
                 game.update(online=True, state=message["state"], artist=message.get("artist", ""), title=message.get("title", ""))
+                if message["state"] == "playing":
+                    removed = await asyncio.to_thread(remove_started_request, message.get("song_file"))
+                    if removed:
+                        await sync_playlist()
     except (asyncio.TimeoutError, ValueError, ConnectionError):
         pass
     finally:

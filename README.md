@@ -48,19 +48,23 @@ game, or wait for the game's automatic reconnect.
 | `USDX_QUEUE_DB` | `usdx-queue.sqlite3` | SQLite database path, relative to the working directory unless absolute |
 | `USDX_SONG_ROOT` | `game/songs` | Directory containing Syncer's downloaded songs and `.usdb` metadata, as seen by this service |
 | `USDX_PLAYLIST_DIR` | unset | USDX's actual playlist directory, as seen by this service; required to export the queue |
-| `USDX_GAME_SONG_ROOT` | unset | Same song directory as seen by USDX, when its path differs from `USDX_SONG_ROOT` |
+| `USDX_GAME_SONG_ROOT` | unset | Base path written into `queue.upl` for USDX, when the game sees songs at a different path than this service |
 
 ## USDX queue playlist
 
 Set `USDX_SONG_ROOT` to Syncer's configured download directory, and
-`USDX_PLAYLIST_DIR` to the playlist directory used by USDX. For portable Windows
+`USDX_GAME_SONG_ROOT` to the corresponding base directory as seen by USDX when
+it differs. Set `USDX_PLAYLIST_DIR` to the playlist directory used by USDX.
+For portable Windows
 builds the latter is normally `playlists` next to the game executable; for an
 installed Windows build it can be `%APPDATA%\ultrastardx\playlists`, and for
 Linux it is typically `~/.ultrastardx/playlists`. The directory must exist and
 be writable by the service. Start or restart the service after setting them.
 
-Requests are persisted in SQLite immediately. Once Syncer reports that lyrics
-and audio are downloaded, the service locates the TXT file from Syncer's
+Requests are persisted in SQLite immediately. When USDX reports that a queued
+song has started playing, the oldest matching request is removed automatically.
+Once Syncer reports that lyrics and audio are downloaded, the service locates
+the TXT file from Syncer's
 `.usdb` metadata and mirrors it to `queue.upl` in request order. Each entry
 includes its exact song path, which this USDX build uses to distinguish songs
 with the same artist and title. The UI shows whether an entry is in the file or
