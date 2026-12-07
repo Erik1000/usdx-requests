@@ -77,6 +77,8 @@ service locates the TXT file from Syncer's
 includes its exact song path, which this USDX build uses to distinguish songs
 with the same artist and title. The UI shows whether an entry is in the file or
 still waiting; file and configuration errors are shown in the queue panel.
+Local song availability is indexed once at startup, so song searches do not
+scan the song directory.
 Playlist export is retried automatically after temporary errors.
 
 Select **Load playlist → queue** in USDX to see updates. The updated USDX build

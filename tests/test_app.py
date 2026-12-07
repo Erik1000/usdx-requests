@@ -251,7 +251,12 @@ class WebTests(unittest.TestCase):
                 return {'status': 'Synchronized'}
             return song
         with patch.object(service, 'syncer', side_effect=fake):
-            self.assertEqual(self.client.get('/api/songs?search=queen').status_code, 200)
+            with patch.object(
+                service,
+                'song_files_available',
+                side_effect=AssertionError('search must not scan local song files'),
+            ):
+                self.assertEqual(self.client.get('/api/songs?search=queen').status_code, 200)
             self.client.post('/api/queue', json={'song_id': 9, 'requester': 'Alice'})
         with service.db() as con:
             snapshot = con.execute('SELECT data FROM song_snapshots WHERE song_id=9').fetchone()
