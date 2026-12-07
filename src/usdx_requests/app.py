@@ -252,6 +252,14 @@ def syncer_status_is_active(status):
     } or status.get("status_code") in (3, 4)
 
 
+async def current_download_status(song_id):
+    try:
+        status = await syncer("GET", f"/api/songs/{song_id}/download")
+    except HTTPException as exc:
+        return f"Unavailable ({exc.status_code})"
+    return syncer_status_label(status) if isinstance(status, dict) else str(status)
+
+
 def store_song_snapshot(con, song, seen=None):
     if not isinstance(song, dict) or not isinstance(song.get("song_id"), int):
         return
@@ -625,9 +633,19 @@ async def songs(
     )
     await asyncio.to_thread(record_search, search, offset, results)
     if isinstance(results, list):
+        statuses = await asyncio.gather(
+            *(
+                current_download_status(song["song_id"])
+                for song in results
+                if isinstance(song, dict) and isinstance(song.get("song_id"), int)
+            )
+        )
+        status_index = 0
         for song in results:
             if isinstance(song, dict) and isinstance(song.get("song_id"), int):
                 song["is_downloaded"] = cached_song_files_available(song["song_id"])
+                song["download_status"] = statuses[status_index]
+                status_index += 1
     return results
 
 

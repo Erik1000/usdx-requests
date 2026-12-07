@@ -278,7 +278,7 @@ class WebTests(unittest.TestCase):
                 'song_files_available',
                 side_effect=AssertionError('search must not scan local song files'),
             ):
-                self.assertEqual(self.client.get('/api/songs?search=queen').status_code, 200)
+                search_result = self.client.get('/api/songs?search=queen').json()
             self.client.post('/api/queue', json={'song_id': 9, 'requester': 'Alice'})
         with service.db() as con:
             snapshot = con.execute('SELECT data FROM song_snapshots WHERE song_id=9').fetchone()
@@ -287,6 +287,7 @@ class WebTests(unittest.TestCase):
         self.assertIn('language', json.loads(snapshot['data']))
         self.assertEqual(search['query'], 'queen')
         self.assertIn('Queen', search['results'])
+        self.assertEqual(search_result[0]['download_status'], 'Synchronized')
         self.assertIn('Queen', request['song_data'])
 
     def test_real_status_connection_and_disconnect(self):
