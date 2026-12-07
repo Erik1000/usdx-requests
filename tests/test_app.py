@@ -25,9 +25,14 @@ class WebTests(unittest.TestCase):
         self.playlist_dir.mkdir()
         self.playlist = patch.object(service, 'PLAYLIST_DIR', str(self.playlist_dir))
         self.game_root = patch.object(service, 'GAME_SONG_ROOT', '')
+        self.game = patch.object(
+            service,
+            'game',
+            {'online': True, 'state': 'idle', 'artist': '', 'title': ''},
+        )
         self.port = patch.object(service, 'STATUS_PORT', 0)
         self.host = patch.object(service, 'STATUS_HOST', '127.0.0.1')
-        for item in (self.db, self.root, self.port, self.host, self.playlist, self.game_root):
+        for item in (self.db, self.root, self.port, self.host, self.playlist, self.game_root, self.game):
             item.start()
             self.addCleanup(item.stop)
         self.client = TestClient(service.app)
@@ -62,6 +67,23 @@ class WebTests(unittest.TestCase):
             result = self.client.post('/api/songs/9/download')
         self.assertEqual(result.status_code, 409)
         self.assertEqual(calls, ['GET', 'POST', 'GET'])
+        with service.db() as con:
+            request = con.execute(
+                'SELECT state, status, response FROM download_requests'
+            ).fetchone()
+        self.assertEqual(request['state'], 'failed')
+        self.assertEqual(request['status'], 'HTTP 409')
+        self.assertIn('pinned', request['response'])
+
+    def test_queue_request_requires_running_game(self):
+        with patch.object(
+            service,
+            'game',
+            {'online': False, 'state': 'offline', 'artist': '', 'title': ''},
+        ):
+            response = self.client.post('/api/queue', json={'song_id': 9})
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('only available while USDX is running', response.json()['detail'])
 
     def test_resolve_metadata_and_reject_ambiguous_or_escaping_paths(self):
         root = Path(self.tmp.name).resolve()

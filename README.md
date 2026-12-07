@@ -80,6 +80,9 @@ still waiting; file and configuration errors are shown in the queue panel.
 Local song availability is indexed once at startup, so song searches do not
 scan the song directory.
 Playlist export is retried automatically after temporary errors.
+Searches and download attempts are recorded in SQLite, including the complete
+song data returned by Syncer. Queue requests are accepted only while USDX is
+connected; searching and downloading remain available while it is offline.
 
 Select **Load playlist → queue** in USDX to see updates. The updated USDX build
 discovers the playlist even if it is created after startup. USDX indexes songs

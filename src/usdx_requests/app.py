@@ -74,6 +74,10 @@ def initialize():
         con.execute("""CREATE TABLE IF NOT EXISTS searches (
             id TEXT PRIMARY KEY, query TEXT NOT NULL, offset INTEGER NOT NULL,
             results TEXT NOT NULL, created REAL NOT NULL)""")
+        con.execute("""CREATE TABLE IF NOT EXISTS download_requests (
+            id TEXT PRIMARY KEY, song_id INTEGER NOT NULL, state TEXT NOT NULL,
+            status TEXT NOT NULL, response TEXT NOT NULL, created REAL NOT NULL,
+            completed REAL)""")
         con.execute(
             "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
@@ -119,7 +123,8 @@ async def syncer(method, path, **kwargs):
 
 async def request_download(song_id):
     status = await syncer("GET", f"/api/songs/{song_id}/download")
-    if song_files_available(song_id, refresh=True) or syncer_status_is_active(status):
+    available = await asyncio.to_thread(song_files_available, song_id, True)
+    if available or syncer_status_is_active(status):
         return status
     try:
         return await syncer("POST", f"/api/songs/{song_id}/download", json={})
@@ -128,7 +133,8 @@ async def request_download(song_id):
         # returns 409, so only accept this after checking its actual state.
         if exc.status_code == 409:
             status = await syncer("GET", f"/api/songs/{song_id}/download")
-            if song_files_available(song_id, refresh=True) or syncer_status_is_active(status):
+            available = await asyncio.to_thread(song_files_available, song_id, True)
+            if available or syncer_status_is_active(status):
                 return status
         raise
 
@@ -280,6 +286,34 @@ def record_search(query, offset, results):
                 offset,
                 json.dumps(results, ensure_ascii=False),
                 now,
+            ),
+        )
+
+
+def start_download_request(song_id):
+    request_id = str(uuid.uuid4())
+    with db() as con:
+        con.execute(
+            """INSERT INTO download_requests
+            (id, song_id, state, status, response, created, completed)
+            VALUES (?, ?, 'pending', '', '{}', ?, NULL)""",
+            (request_id, song_id, time.time()),
+        )
+    return request_id
+
+
+def finish_download_request(request_id, state, status, response):
+    with db() as con:
+        con.execute(
+            """UPDATE download_requests
+            SET state=?, status=?, response=?, completed=?
+            WHERE id=?""",
+            (
+                state,
+                syncer_status_label(status) if isinstance(status, dict) else str(status),
+                json.dumps(response, ensure_ascii=False),
+                time.time(),
+                request_id,
             ),
         )
 
@@ -509,7 +543,7 @@ async def update_downloads():
         for song_id in ids:
             try:
                 status = await syncer("GET", f"/api/songs/{song_id}/download")
-                available = song_files_available(song_id, refresh=True)
+                available = await asyncio.to_thread(song_files_available, song_id, True)
                 if available:
                     with db() as con:
                         changed |= bool(
@@ -599,7 +633,22 @@ async def songs(
 
 @app.post("/api/songs/{song_id}/download")
 async def download(song_id: int):
-    return await request_download(song_id)
+    request_id = await asyncio.to_thread(start_download_request, song_id)
+    try:
+        result = await request_download(song_id)
+    except HTTPException as exc:
+        await asyncio.to_thread(
+            finish_download_request,
+            request_id,
+            "failed",
+            {"status": f"HTTP {exc.status_code}"},
+            {"error": exc.detail},
+        )
+        raise
+    available = await asyncio.to_thread(song_files_available, song_id, True)
+    state = "available" if available else "requested"
+    await asyncio.to_thread(finish_download_request, request_id, state, result, result)
+    return result
 
 
 @app.get("/api/status")
@@ -630,6 +679,8 @@ async def queue():
 
 @app.post("/api/queue", status_code=201)
 async def enqueue(request: QueueRequest):
+    if not game["online"]:
+        raise HTTPException(409, "Song requests are only available while USDX is running")
     requester = (request.requester or "").strip()
     song = await syncer("GET", f"/api/songs/{request.song_id}")
     with db() as con:
@@ -643,7 +694,9 @@ async def enqueue(request: QueueRequest):
         requester,
         int(request.lyrics),
         int(request.vocals),
-        "ready" if song_files_available(request.song_id, refresh=True) else "downloading",
+        "ready"
+        if await asyncio.to_thread(song_files_available, request.song_id, True)
+        else "downloading",
         "",
         time.time(),
         json.dumps(song, ensure_ascii=False, sort_keys=True),
@@ -679,7 +732,9 @@ async def admin_entries_with_status():
     for entry in entries:
         status = statuses[entry["song_id"]]
         entry["usdb_status"] = syncer_status_label(status)
-        entry["files_available"] = song_files_available(entry["song_id"], refresh=True)
+        entry["files_available"] = await asyncio.to_thread(
+            song_files_available, entry["song_id"], True
+        )
     return entries
 
 
